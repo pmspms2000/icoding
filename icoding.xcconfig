@@ -1,0 +1,4 @@
+// WasmKit는 패키지 매니페스트에서 모든 경고를 에러로 처리(-warnings-as-errors)한다.
+// Xcode는 패키지 의존성 경고를 기본 억제(-suppress-warnings)하는데, 두 옵션이
+// 충돌해 빌드가 실패한다. 빌드 전반에서 경고 억제를 꺼서 충돌을 없앤다.
+SWIFT_SUPPRESS_WARNINGS = NO

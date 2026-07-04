@@ -1,0 +1,22 @@
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+*.xcscmblueprint
+xcuserdata/
+*.moved-aside
+
+# macOS
+.DS_Store
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Secrets — 자격 증명은 절대 커밋하지 않는다
+*.pem
+*.key
+secrets.plist
+
+# Claude Code 로컬 설정 (개인 환경)
+.claude/settings.local.json
