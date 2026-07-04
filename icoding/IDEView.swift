@@ -20,6 +20,7 @@ struct IDEView: View {
     @State private var session: WasmEngine.WasiSession?
     @State private var saveTask: Task<Void, Never>?
     @AppStorage("editorFontSize") private var editorFontSize: Double = 15
+    @State private var goToLine: Int?
 
     init(store: FileStore, file: SourceFile) {
         self.store = store
@@ -101,7 +102,10 @@ struct IDEView: View {
     // MARK: - 화면 구성
 
     private var editor: some View {
-        CodeTextView(text: $code, adjustableFontSize: $editorFontSize)   // 핀치로 크기 조절
+        CodeTextView(text: $code,
+                     adjustableFontSize: $editorFontSize,   // 핀치로 크기 조절
+                     showLineNumbers: true,
+                     goToLine: $goToLine)                    // 콘솔 에러 탭 → 줄 이동
             .frame(maxHeight: .infinity)
     }
 
@@ -121,33 +125,44 @@ struct IDEView: View {
         .background(Color(.secondarySystemBackground))
     }
 
-    /// 콘솔 텍스트 색칠: 에러=빨강, 경고=노랑, 성공/기본=초록
-    private var consoleText: AttributedString {
-        var result = AttributedString()
-        for line in output.split(separator: "\n", omittingEmptySubsequences: false) {
-            var part = AttributedString(line + "\n")
-            if line.contains("error:") || line.contains("❌") || line.contains("[엔진 오류]") {
-                part.foregroundColor = .red
-            } else if line.contains("warning:") {
-                part.foregroundColor = .yellow
-            } else {
-                part.foregroundColor = .green
-            }
-            result += part
+    private func consoleLineColor(_ line: Substring) -> Color {
+        if line.contains("error:") || line.contains("❌") || line.contains("[엔진 오류]") { return .red }
+        if line.contains("warning:") { return .yellow }
+        return .green
+    }
+
+    /// "main.cpp:5:10: error:" / "에러 위치: 5행" 류에서 줄 번호 추출 (탭하면 이동)
+    private func errorLine(in line: Substring) -> Int? {
+        guard line.contains("error") || line.contains("에러 위치") else { return nil }
+        if let m = line.range(of: #"main\.(?:cpp|c):(\d+):"#, options: .regularExpression) {
+            return Int(line[m].split(separator: ":")[1])
         }
-        return result
+        if let m = line.range(of: #"(\d+)행"#, options: .regularExpression) {
+            return Int(line[m].dropLast(1))
+        }
+        return nil
     }
 
     private var console: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    Text(consoleText)
-                        .font(.system(.callout, design: .monospaced))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .id("console-end")
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(output.split(separator: "\n", omittingEmptySubsequences: false).enumerated()),
+                                id: \.offset) { _, line in
+                            let jump = errorLine(in: line)
+                            Text(line.isEmpty ? " " : line)
+                                .font(.system(.callout, design: .monospaced))
+                                .foregroundStyle(consoleLineColor(line))
+                                .underline(jump != nil)   // 탭 가능한 에러 줄 표시
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                                .textSelection(.enabled)
+                                .onTapGesture { if let jump { goToLine = jump } }
+                        }
+                        Color.clear.frame(height: 1).id("console-end")
+                    }
+                    .padding(10)
                 }
                 .onChange(of: output) {
                     proxy.scrollTo("console-end", anchor: .bottom)

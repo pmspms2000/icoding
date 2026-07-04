@@ -1,6 +1,71 @@
 import SwiftUI
 import UIKit
 
+/// 에디터 왼쪽의 줄 번호 표시대.
+/// 텍스트 뷰의 레이아웃을 읽어 화면에 보이는 줄의 번호만 그린다 (스크롤/편집 시 다시 그림).
+final class LineNumberGutter: UIView {
+    private weak var textView: UITextView?
+
+    init(textView: UITextView) {
+        self.textView = textView
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func draw(_ rect: CGRect) {
+        guard let tv = textView else { return }
+        let lm = tv.layoutManager
+        let ns = (tv.text ?? "") as NSString
+
+        // 줄 시작 위치 목록 (줄 번호 계산용)
+        var lineStarts: [Int] = [0]
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length),
+                               options: [.byLines, .substringNotRequired]) { _, _, enclosing, _ in
+            let next = enclosing.location + enclosing.length
+            if next <= ns.length { lineStarts.append(next) }
+        }
+
+        let font = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.tertiaryLabel]
+        let inset = tv.textContainerInset
+        let offsetY = tv.contentOffset.y
+
+        func drawNumber(_ n: Int, atY y: CGFloat, lineHeight: CGFloat) {
+            let str = "\(n)" as NSString
+            let size = str.size(withAttributes: attrs)
+            str.draw(at: CGPoint(x: bounds.width - 8 - size.width,
+                                 y: y + (lineHeight - size.height) / 2),
+                     withAttributes: attrs)
+        }
+
+        let visible = CGRect(x: 0, y: offsetY, width: tv.bounds.width, height: tv.bounds.height)
+        let glyphRange = lm.glyphRange(forBoundingRect: visible, in: tv.textContainer)
+        lm.enumerateLineFragments(forGlyphRange: glyphRange) { fragRect, _, _, gRange, _ in
+            let charIdx = lm.characterIndexForGlyph(at: gRange.location)
+            // 랩된(자동 줄바꿈) 줄에는 번호를 붙이지 않는다 — 실제 줄 시작만
+            let isLineStart = charIdx == 0 || (charIdx > 0 && ns.character(at: charIdx - 1) == 0x0A)
+            guard isLineStart else { return }
+            // 이진 탐색으로 줄 번호 찾기
+            var lo = 0, hi = lineStarts.count - 1
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2
+                if lineStarts[mid] <= charIdx { lo = mid } else { hi = mid - 1 }
+            }
+            drawNumber(lo + 1, atY: fragRect.minY + inset.top - offsetY, lineHeight: fragRect.height)
+        }
+
+        // 마지막이 빈 줄(개행으로 끝남)인 경우의 번호
+        if lm.extraLineFragmentTextContainer != nil {
+            let r = lm.extraLineFragmentRect
+            drawNumber(lineStarts.count, atY: r.minY + inset.top - offsetY, lineHeight: r.height)
+        }
+    }
+}
+
 /// 코드 편집용 텍스트 뷰 (UITextView 래퍼).
 ///
 /// SwiftUI TextEditor 대신 쓰는 이유:
@@ -12,11 +77,16 @@ struct CodeTextView: UIViewRepresentable {
     var fontSize: Double = 15
     var highlighting = true   // 문법 강조 (stdin 칸 등에선 끔)
     var adjustableFontSize: Binding<Double>? = nil   // 핀치 줌으로 크기 조절 (@AppStorage 연결용)
+    var showLineNumbers = false
+    var goToLine: Binding<Int?>? = nil   // 값이 설정되면 해당 줄로 커서 이동 (에러 탭 점프)
 
     private var currentFontSize: Double { adjustableFontSize?.wrappedValue ?? fontSize }
+    private static let gutterWidth: CGFloat = 42
 
-    func makeUIView(context: Context) -> UITextView {
+    func makeUIView(context: Context) -> UIView {
+        let container = UIView()
         let tv = UITextView()
+        context.coordinator.boundTextView = tv
         tv.delegate = context.coordinator
         context.coordinator.configureAttributes(size: currentFontSize)
         tv.font = .monospacedSystemFont(ofSize: currentFontSize, weight: .regular)
@@ -38,26 +108,47 @@ struct CodeTextView: UIViewRepresentable {
         tv.alwaysBounceVertical = true
         tv.isFindInteractionEnabled = true   // ⌘F 찾기/바꾸기
         tv.backgroundColor = .clear
-        tv.textContainerInset = UIEdgeInsets(top: 8, left: 6, bottom: 8, right: 6)
+        let leftInset: CGFloat = showLineNumbers ? Self.gutterWidth + 4 : 6
+        tv.textContainerInset = UIEdgeInsets(top: 8, left: leftInset, bottom: 8, right: 6)
         tv.text = text
         context.coordinator.applyAttributes(tv)
         if highlighting {   // 코드 에디터에서만 자동완성 바 표시
             context.coordinator.setupCompletionBar(tv)
         }
-        return tv
+
+        container.addSubview(tv)
+        tv.frame = container.bounds
+        tv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+
+        if showLineNumbers {
+            let gutter = LineNumberGutter(textView: tv)
+            gutter.frame = CGRect(x: 0, y: 0, width: Self.gutterWidth, height: container.bounds.height)
+            gutter.autoresizingMask = [.flexibleHeight]
+            container.addSubview(gutter)
+            context.coordinator.gutter = gutter
+        }
+        return container
     }
 
-    func updateUIView(_ tv: UITextView, context: Context) {
+    func updateUIView(_ container: UIView, context: Context) {
         context.coordinator.parent = self
+        guard let tv = context.coordinator.boundTextView else { return }
         // 외부에서 텍스트가 바뀐 경우만 반영 (타이핑 중 커서 리셋 방지)
         if tv.text != text {
             tv.text = text
             context.coordinator.applyAttributes(tv)
+            context.coordinator.gutter?.setNeedsDisplay()
         }
         // 글꼴 크기 변경 반영 (핀치 줌)
         if context.coordinator.appliedFontSize != currentFontSize {
             context.coordinator.configureAttributes(size: currentFontSize)
             context.coordinator.applyAttributes(tv)
+            context.coordinator.gutter?.setNeedsDisplay()
+        }
+        // 줄 이동 요청 (콘솔의 에러 줄 탭)
+        if let binding = goToLine, let line = binding.wrappedValue {
+            context.coordinator.moveCursor(toLine: line, in: tv)
+            DispatchQueue.main.async { binding.wrappedValue = nil }
         }
     }
 
@@ -67,8 +158,31 @@ struct CodeTextView: UIViewRepresentable {
         var parent: CodeTextView
         var typingAttributes: [NSAttributedString.Key: Any] = [:]
         var appliedFontSize: Double = 0
+        weak var gutter: LineNumberGutter?
         private var pinchBaseSize: Double = 15
         init(_ parent: CodeTextView) { self.parent = parent }
+
+        /// 지정한 줄(1부터)의 시작으로 커서를 옮기고 화면에 보이게 스크롤한다.
+        func moveCursor(toLine line: Int, in tv: UITextView) {
+            let ns = tv.text as NSString
+            var current = 1
+            var location = 0
+            while current < line, location < ns.length {
+                let r = ns.range(of: "\n", range: NSRange(location: location, length: ns.length - location))
+                guard r.location != NSNotFound else { break }
+                location = r.location + 1
+                current += 1
+            }
+            // 해당 줄 전체를 선택해 시각적으로 표시
+            let lineRange = ns.lineRange(for: NSRange(location: min(location, max(0, ns.length)), length: 0))
+            tv.selectedRange = lineRange
+            tv.scrollRangeToVisible(lineRange)
+            tv.becomeFirstResponder()
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            gutter?.setNeedsDisplay()
+        }
 
         /// 폰트/탭폭(4글자) 속성 구성. 탭 문자(\t)도 정확히 4글자 폭으로 렌더링된다.
         /// (직접 타이핑하는 Tab 키는 delegate에서 스페이스 4칸으로 변환)
@@ -110,6 +224,7 @@ struct CodeTextView: UIViewRepresentable {
             parent.text = textView.text
             highlight(textView)
             updateCompletions(textView)
+            gutter?.setNeedsDisplay()
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
@@ -122,7 +237,7 @@ struct CodeTextView: UIViewRepresentable {
         private weak var completionScroll: UIScrollView?
         private var currentSuggestions: [CppCompletion.Suggestion] = []
         private var currentReplaceRange = NSRange(location: 0, length: 0)
-        private weak var boundTextView: UITextView?
+        weak var boundTextView: UITextView?
 
         func setupCompletionBar(_ textView: UITextView) {
             boundTextView = textView
